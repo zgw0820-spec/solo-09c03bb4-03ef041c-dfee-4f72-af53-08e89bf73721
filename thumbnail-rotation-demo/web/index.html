@@ -361,14 +361,25 @@ function resultBadge(ev) {
   return `<span class="badge warn">暂存</span>`;
 }
 
+function fmtAge(ts) {
+  if (!ts) return "";
+  const age = Math.max(0, Math.round((Date.now() / 1000) - ts));
+  return `${age}s 前`;
+}
+
 function renderGenerations(gens) {
   const tbody = $("gens-body");
   if (!gens.length) { tbody.innerHTML = '<tr><td colspan="9" class="muted">尚未有工作进程注册</td></tr>'; return; }
   tbody.innerHTML = gens.slice().reverse().map((g) => {
     const alive = g.process_alive;
-    const aliveCell = alive === null
-      ? '<span class="badge muted">未知</span>'
-      : alive ? '<span class="badge ok">● 存活</span>' : `<span class="badge exited">○ 已退出${g.supervisor_exit_code != null ? " rc=" + g.supervisor_exit_code : ""}</span>`;
+    let aliveCell;
+    if (alive === null) {
+      aliveCell = `<span class="badge muted" title="${esc(g.liveness_observed_at ? "最近观测：" + fmtAge(g.liveness_observed_at) : "没有监管器观测")}">未知</span>`;
+    } else if (alive) {
+      aliveCell = `<span class="badge ok" title="监管器近 5 秒内确认存活（${esc(fmtAge(g.liveness_observed_at))}）">● 存活</span>`;
+    } else {
+      aliveCell = `<span class="badge exited">○ 已退出${g.supervisor_exit_code != null ? " rc=" + g.supervisor_exit_code : ""}</span>`;
+    }
     let catchCell = '<span class="badge muted">进行中</span>';
     if (g.state === "exited") {
       if (g.caught_up === true) catchCell = '<span class="badge ok">✓ 计数已补齐</span>';
@@ -413,8 +424,16 @@ async function refresh() {
 
   const sup = state.supervisor;
   const sp = $("sup-pill");
-  if (sup) { sp.className = "badge ok"; sp.textContent = `在线 · 当前 ${sup.current_id || "—"} · boot ${sup.boot_id}`; }
-  else { sp.className = "badge bad"; sp.textContent = "不可达（轮换不可用）"; }
+  if (sup && sup.reachable) {
+    sp.className = "badge ok";
+    sp.textContent = `在线 · 当前 ${sup.current_id || "—"} · boot ${sup.boot_id}`;
+  } else if (sup) {
+    sp.className = "badge bad";
+    sp.textContent = `失联（${fmtAge(sup.last_ok_at)}最后一次成功）· 存活列标未知`;
+  } else {
+    sp.className = "badge bad";
+    sp.textContent = "不可达（轮换不可用）";
+  }
 
   $("stat-total").innerHTML = state.total_success + '<small>件</small>';
   $("stat-staged").innerHTML = state.staged_total + '<small>条</small>';

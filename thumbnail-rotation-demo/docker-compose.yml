@@ -38,6 +38,8 @@ services:
     container_name: thumb-demo-worker
     # 覆盖镜像默认的 collector CMD：本服务运行代次进程监管器。
     command: ["python", "-m", "app.supervisor"]
+    # 监管器本身作为 PID 1 接收 docker stop 的 SIGTERM，从而先回收 worker 代次。
+    stop_signal: SIGTERM
     depends_on:
       collector:
         condition: service_healthy
@@ -51,6 +53,9 @@ services:
       DELAYED_WORK_SECONDS: "10"
       WORKER_THREADS: "2"
       HEARTBEAT_INTERVAL: "2"
+      LIVENESS_FRESH_SECONDS: "5"
+      SUPERVISOR_POLL_INTERVAL: "1"
+      SUPERVISOR_TIMEOUT: "1"
     ports:
       # 便于宿主机直接查看监管器状态 / 手动触发轮换
       - "8081:8081"

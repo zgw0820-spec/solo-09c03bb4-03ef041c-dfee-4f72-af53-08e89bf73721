@@ -45,3 +45,11 @@ POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "0.6"))
 HEARTBEAT_INTERVAL = float(os.environ.get("HEARTBEAT_INTERVAL", "2.0"))
 DRAIN_TIMEOUT = float(os.environ.get("DRAIN_TIMEOUT", "30.0"))
 HTTP_TIMEOUT = float(os.environ.get("HTTP_TIMEOUT", "10.0"))
+
+# Process liveness is sourced ONLY from the supervisor's authoritative /state
+# (it reaps the real child processes). The collector polls it in the background
+# so /metrics never blocks on the supervisor, and treats a "still alive" reading
+# as valid for this many seconds; older unconfirmed generations become "unknown".
+LIVENESS_FRESH_SECONDS = float(os.environ.get("LIVENESS_FRESH_SECONDS", "5.0"))
+SUPERVISOR_POLL_INTERVAL = float(os.environ.get("SUPERVISOR_POLL_INTERVAL", "1.0"))
+SUPERVISOR_TIMEOUT = float(os.environ.get("SUPERVISOR_TIMEOUT", "1.0"))

@@ -82,6 +82,21 @@ CREATE TABLE IF NOT EXISTS report_events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_gen_applied ON report_events(generation, applied);
 CREATE INDEX IF NOT EXISTS idx_events_received ON report_events(received_at);
+
+-- Last authoritative liveness observation per generation, written by the
+-- collector's supervisor poller. ``alive=1`` is only trusted until
+-- ``observed_at + LIVENESS_FRESH_SECONDS``; ``alive=0`` (confirmed exit) is
+-- terminal and survived collector/supervisor restarts.
+CREATE TABLE IF NOT EXISTS liveness (
+    generation    TEXT PRIMARY KEY,
+    alive         INTEGER NOT NULL,
+    pid           INTEGER,
+    exit_code     INTEGER,
+    stop_requested INTEGER NOT NULL DEFAULT 0,
+    started_at    REAL,
+    observed_at   REAL NOT NULL,
+    source        TEXT NOT NULL DEFAULT 'supervisor'
+);
 """
 
 
@@ -394,9 +409,150 @@ def latest_event_payload(event_id: str | None = None) -> dict[str, Any] | None:
     }
 
 
+# ---------------------------------------------------------------- liveness
+
+def record_supervisor_observation(payload: dict[str, Any] | None,
+                                  error: str | None = None) -> None:
+    """Persist the supervisor's authoritative process view.
+
+    Called in the background by the collector's poller. ``payload=None`` means
+    the supervisor could not be reached: it never downgrades an existing
+    observation — unconfirmed generations simply age out to ``unknown``.
+    """
+    now = time.time()
+    with db() as conn:
+        if payload is None:
+            conn.execute(
+                "INSERT INTO kv(key,value) VALUES('supervisor_last_error_at',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(now),),
+            )
+            conn.execute(
+                "INSERT INTO kv(key,value) VALUES('supervisor_last_error',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(error or "unreachable"),),
+            )
+            return
+
+        for sg in payload.get("generations", []) or []:
+            gid = str(sg.get("id") or "")
+            if not gid:
+                continue
+            alive = bool(sg.get("alive"))
+            exit_code = sg.get("exit_code")
+            existing = conn.execute(
+                "SELECT alive, exit_code FROM liveness WHERE generation=?", (gid,)
+            ).fetchone()
+            if existing is not None and existing["alive"] == 0:
+                # A confirmed exit is terminal; never resurrect it if a
+                # stale/duplicated supervisor snapshot says otherwise.
+                continue
+            conn.execute(
+                """
+                INSERT INTO liveness
+                    (generation, alive, pid, exit_code, stop_requested,
+                     started_at, observed_at, source)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'supervisor')
+                ON CONFLICT(generation) DO UPDATE SET
+                    alive=excluded.alive,
+                    pid=excluded.pid,
+                    exit_code=excluded.exit_code,
+                    stop_requested=excluded.stop_requested,
+                    started_at=excluded.started_at,
+                    observed_at=excluded.observed_at,
+                    source='supervisor'
+                """,
+                (
+                    gid,
+                    1 if alive else 0,
+                    sg.get("pid"),
+                    int(exit_code) if exit_code is not None else None,
+                    1 if sg.get("stop_requested") else 0,
+                    sg.get("started_at"),
+                    now,
+                ),
+            )
+
+        meta = {
+            "boot_id": payload.get("boot_id"),
+            "current_id": payload.get("current_id"),
+            "worker_name": payload.get("worker_name"),
+            "observed_at": now,
+        }
+        conn.execute(
+            "INSERT INTO kv(key,value) VALUES('supervisor_meta',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (json.dumps(meta),),
+        )
+        conn.execute(
+            "INSERT INTO kv(key,value) VALUES('supervisor_last_ok_at',?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(now),),
+        )
+        conn.execute(
+            "INSERT INTO kv(key,value) VALUES('supervisor_last_error', '') "
+            "ON CONFLICT(key) DO UPDATE SET value=''"
+        )
+
+
+def _kv_dict(conn: sqlite3.Connection) -> dict[str, str]:
+    return {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM kv")}
+
+
+def _liveness_view(row: sqlite3.Row | None, now: float) -> str:
+    """Return ``alive`` / ``exited`` / ``unknown`` for a generation."""
+    if row is None:
+        return "unknown"
+    if row["alive"] == 0:
+        return "exited"
+    if now - float(row["observed_at"]) <= config.LIVENESS_FRESH_SECONDS:
+        return "alive"
+    return "unknown"
+
+
+def supervisor_status() -> dict[str, Any]:
+    """Last supervisor observation, for the page (never blocks on the network)."""
+    now = time.time()
+    with db() as conn:
+        kv = _kv_dict(conn)
+    meta: dict[str, Any] = {}
+    try:
+        meta = json.loads(kv.get("supervisor_meta") or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    last_ok = kv.get("supervisor_last_ok_at")
+    last_ok_at = float(last_ok) if last_ok else None
+    last_error_at_raw = kv.get("supervisor_last_error_at")
+    last_error_at = float(last_error_at_raw) if last_error_at_raw else None
+    reachable = (
+        last_ok_at is not None
+        and now - last_ok_at <= config.LIVENESS_FRESH_SECONDS
+        # A newer failed poll means the supervisor was just seen as gone.
+        and (last_error_at is None or last_error_at <= last_ok_at)
+    )
+    return {
+        "reachable": reachable,
+        "boot_id": meta.get("boot_id"),
+        "current_id": meta.get("current_id"),
+        "worker_name": meta.get("worker_name"),
+        "observed_at": meta.get("observed_at"),
+        "last_ok_at": last_ok_at,
+        "last_error": kv.get("supervisor_last_error") or None,
+        "last_error_at": last_error_at,
+    }
+
+
 # ---------------------------------------------------------------- snapshot
 
 def snapshot(supervisor_state: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build the page/metrics snapshot.
+
+    ``supervisor_state`` is ignored: process liveness comes only from the
+    persisted observations written by ``record_supervisor_observation`` (the
+    collector's background poller), so a slow/unreachable supervisor can never
+    block or fabricate an "alive" reading.
+    """
+    now = time.time()
     with db() as conn:
         paused_row = conn.execute("SELECT value FROM kv WHERE key='paused'").fetchone()
         paused = (paused_row["value"] if paused_row else "0") == "1"
@@ -440,21 +596,35 @@ def snapshot(supervisor_state: dict[str, Any] | None = None) -> dict[str, Any]:
             "SELECT id, ts, kind, message, data FROM control_log "
             "ORDER BY id DESC LIMIT 30"
         )]
+        live_rows = {
+            r["generation"]: dict(r)
+            for r in conn.execute("SELECT * FROM liveness")
+        }
+        kv = _kv_dict(conn)
 
-    sup_gens = {g["id"]: g for g in (supervisor_state or {}).get("generations", [])}
     for g in gen_rows:
         c = counts.get(g["id"], {"booked": 0, "staged": 0})
         g["booked"] = c["booked"]
         g["staged_count"] = c["staged"]
-        sg = sup_gens.get(g["id"])
-        if sg is not None:
-            g["process_alive"] = sg.get("alive")
-            g["supervisor_exit_code"] = sg.get("exit_code")
-            if not g.get("pid") and sg.get("pid"):
-                g["pid"] = sg["pid"]
-        else:
-            g["process_alive"] = None
-            g["supervisor_exit_code"] = None
+
+        lv = live_rows.get(g["id"])
+        view = _liveness_view(lv, now)
+        # ``process_alive`` keeps its historical contract for the page:
+        # True=alive, False=confirmed exit, None=unknown (no fresh observation).
+        g["process_alive"] = {"alive": True, "exited": False, "unknown": None}[view]
+        g["liveness"] = view
+        g["liveness_observed_at"] = lv["observed_at"] if lv else None
+        g["supervisor_exit_code"] = (
+            lv.get("exit_code") if lv is not None and view == "exited" else None
+        )
+        if view == "exited":
+            g["state"] = "exited"
+            if g.get("exit_code") is None and g["supervisor_exit_code"] is not None:
+                g["exit_code"] = g["supervisor_exit_code"]
+        if not g.get("pid") and lv and lv.get("pid"):
+            g["pid"] = lv["pid"]
+        if lv and lv.get("stop_requested"):
+            g["stop_requested"] = True
 
         declared = g.get("declared_success")
         if g["state"] == "exited" and declared is not None:
@@ -478,5 +648,5 @@ def snapshot(supervisor_state: dict[str, Any] | None = None) -> dict[str, Any]:
         "generations": gen_rows,
         "recent_events": recent_events,
         "log": log_rows,
-        "supervisor": supervisor_state,
+        "supervisor": supervisor_status(),
     }

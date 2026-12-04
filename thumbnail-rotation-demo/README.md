@@ -4,8 +4,9 @@
 Pillow 生成缩略图；轮换工作进程时，**同名替身 `thumb-worker` 立即接新单，旧进程
 优雅排空手头任务后退出**。两代进程分别从零累计上报，收集端用确定性幂等键保证
 **重复 / 迟到 / 重启补发都不多计、不冲账**；网页可暂停 / 恢复收数，暂停期间
-`/metrics` 仍按 Prometheus 格式提供已入账总数，恢复后自动补齐旧代最后的成功量，
-页面明确展示旧进程是否退出、计数是否补齐。
+`/metrics` 仍按 Prometheus 格式提供已入账总数，恢复后自动补齐旧代最后的成功量；
+进程存活/退出由监管器权威判定并出现在页面与 `thumbnail_generation_process_alive`，
+监管器失联时未确认代次显示为未知、已确认退出仍为 0。
 
 ## 架构
 
@@ -87,7 +88,26 @@ docker compose down -v              # 连同数据卷彻底重置（从零开始
    # 再点几次“重发最近一条上报”，全部 duplicate，总量不变。
    ```
 
-   也可以直接跑自动校验脚本（见下），它会自动完成含两次收集端重启的全流程断言。
+9. **存活指标与监管器失联演练**：
+   - 正常时 `/metrics` 对 g1（已确认退出）报
+     `thumbnail_generation_process_alive{generation="g1"} 0`，对 g2（存活）报 `1`；
+     页面的「PID / 存活」列同步显示 **已退出 rc=0** / **● 存活**。
+   - 停掉监管器让收集端与它失联（容器方式）：
+
+     ```bash
+     docker compose stop worker
+     # 约 5 秒后（LIVENESS_FRESH_SECONDS）：g2 不再有近 5 秒的存活观测，
+     #   页面存活列变「未知」，/metrics 直接省略 g2 这一行（不报 0 也不报 1）；
+     #   g1 是已确认退出，仍然报 0；thumbnail_success_total 照常提供、请求不卡住。
+     docker compose start worker
+     # 监管器重启后更多一个新代（g3）；5 秒内 /metrics 出现 g3=1、g1 仍=0。
+     ```
+
+   > 用 SIGKILL/强杀监管器时，其 worker 子进程可能变成孤儿继续运行；
+   > 存活判定只信监管器，所以此时页面会显示「未知」而不是臆造「存活」。
+
+> 也可以直接跑自动校验脚本（见下），它会自动完成含两次收集端重启与
+> 监管器失联/重启全流程断言。
 
 ## 方式二：本地普通进程运行（无 Docker 时）
 
@@ -109,12 +129,13 @@ bash scripts/stop_local.sh                    # 回收监管器/收集端/所有
 ## 自动校验
 
 ```bash
-# 进程内幂等 / 暂停 / 补齐 / Prometheus 渲染（23 项断言，秒级）
+# 进程内幂等 / 暂停 / 补齐 / Prometheus 渲染 / 存活指标（37 项断言，秒级）
 .venv/bin/python tests/test_idempotency.py
 
 # 全流程 E2E：在 /tmp 建隔离数据目录，真实拉起 collector + supervisor + worker，
 # 用 3s 延时任务跑完整剧本，含幂等重放、暂停-轮换-排空-恢复补齐、
-# 两次收集端重启与补发去重、7 张缩略图尺寸校验（45 项检查，约 1 分钟）
+# 两次收集端重启与补发去重、监管器失联/重启的存活读数、
+# 7 张缩略图尺寸校验（63 项检查，约 1 分钟）
 .venv/bin/python scripts/e2e_check.py
 ```
 
@@ -136,8 +157,14 @@ E2E 全部通过时退出码为 0，并自动清理临时目录；失败时保�
   `finalize(declared_success=本代渲染总数)` 后 `exit 0`。
 - **补齐判定**：收集端快照对已退出代次计算
   `caught_up = (booked == declared_success and staged_count == 0)`；
-  同时合并监管器 `/state` 的真实进程存活与退出码，页面同时展示
-  「数据库状态」与「进程是否真的退出」。
+  页面同时展示「数据库状态」与「进程是否真的退出」。
+- **进程存活只信监管器**：收集端后台线程每秒拉取监管器 `/state`（超时 1s），
+  把每个代次的 `alive/exit_code/stop_requested` 持久化到 SQLite `liveness` 表；
+  `/metrics` 与页面只读这份缓存，绝不拿心跳或成功计数替代存活，也不在请求路径上
+  等监管器应答。`alive=1` 只在此后 5 秒内有效（`LIVENESS_FRESH_SECONDS`），
+  过期且未确认的代次在页面上标「未知」、在 `/metrics` 中省略该行；`alive=0`
+  （监管器已 wait 到子进程退出）是终态，跨收集端重启、监管器重启都继续报 0，
+  不会被后续快照复活。监管器不可达只会让「存活」观测自然过期，不改变已确认退出。
 - **代次 id 不复用**：监管器把 `next_seq` 持久化到 `worker-state/supervisor_state.json`，
   即使 worker 容器 / 监管器重启，新一代仍是 `gN+1`，不会与收集端历史代次主键冲突。
 - **真实出图**：worker 用 Pillow 按任务 id 哈希生成配色与图形的 800×600 源图，
@@ -174,28 +201,38 @@ E2E 全部通过时退出码为 0，并自动清理临时目录；失败时保�
 | `WORKER_NAME` | `thumb-worker` | 所有代次共用的同名进程名 |
 | `NORMAL_WORK_SECONDS` / `DELAYED_WORK_SECONDS` | `0.6` / `12.0` | 两类任务的模拟处理时长（渲染本身真实） |
 | `WORKER_THREADS` | `2` | 每个代次的并发任务线程数 |
-| `HEARTBEAT_INTERVAL` | `2.0` | 心跳间隔 |
+| `HEARTBEAT_INTERVAL` | `2.0` | 心跳间隔（仅展示在途/累计，不参与存活判定） |
+| `LIVENESS_FRESH_SECONDS` | `5.0` | 监管器「存活」观测的有效期；过期未确认即视为未知 |
+| `SUPERVISOR_POLL_INTERVAL` | `1.0` | 收集端后台拉取监管器 `/state` 的间隔 |
+| `SUPERVISOR_TIMEOUT` | `1.0` | 该拉取的超时（不阻塞 `/metrics`） |
 
 ## 本次交付的验证记录
 
 在交付环境（Debian 12、Python 3.11.2、无 Docker 引擎套接字的沙箱容器）中实际执行：
 
-- `tests/test_idempotency.py`：**23 项断言全部通过**（幂等、暂停暂存、恢复补齐、
-  旧代退出后迟到事件、队列原子领取、SQLite 持久化、Prometheus 文本）。
-- `scripts/e2e_check.py`：**45 项检查全部通过、退出码 0**。真实拉起
-  collector / supervisor / g1 / g2 进程并完成：3 个普通任务真实出图且可经
-  HTTP 访问；重复上报不增总量；暂停冻结指标并暂存；2 个延时任务被 g1 在途持有；
-  暂停中轮换 → g2 完成新普通任务、g1 做完延时活后 `exit 0` 且自报 5 件；
+- `tests/test_idempotency.py`：**37 项断言全部通过**（幂等、暂停暂存、恢复补齐、
+  旧代退出后迟到事件、队列原子领取、SQLite 持久化、Prometheus 文本；以及新增的
+  存活语义：确认退出=0、确认存活=1、观测过期省略该行、仅心跳不报存活、
+  监管器重启不复活已退出代次、失联时成功件数照常提供）。
+- `scripts/e2e_check.py`：**63 项检查全部通过、退出码 0**（连续 3 次运行稳定）。
+  真实拉起 collector / supervisor / g1 / g2…g3 进程并完成：3 个普通任务真实出图
+  且可经 HTTP 访问；重复上报不增总量；暂停冻结指标并暂存；2 个延时任务被 g1
+  在途持有；暂停中轮换 → g2 完成新普通任务、g1 做完延时活后 `exit 0` 且自报 5 件；
   恢复一次性补齐 4 条暂存、g1 `booked==declared==5`；全局 7 件与指标一致；
   旧代退出后重发其末事件为 duplicate；**收集端两次重启后总量续算为 7、重放 7 条
   事件全部 duplicate**；暂停状态跨重启保持；7 张 JPEG 均为 192×144。
+  本次新增的存活场景实测：轮换后 **2.55s** 内 `/metrics` 出现 g2=1、g1=0；
+  收集端重启后 g1 仍=0；**SIGKILL 监管器后 3.27s** 内 g2 行被省略（页面标未知）、
+  g1 仍=0、`thumbnail_success_total` 仍为 7 且 `/metrics` 立即返回；重启监管器后
+  5 秒内 g3=1、g1 仍=0、g2 未被误报存活。
 - `scripts/run_local.sh` + 手动冒烟：脚本拉起整套栈，页面 / API / 指标正常，
   经收集端触发轮换后 g1 优雅退出且 `caught_up=true`、g2 存活；
   `scripts/stop_local.sh` 验证可回收全部进程、释放 8000/8081 端口并清理 pid 文件
   （期间发现并修复了停止脚本 `set -u` 下的变量作用域问题）。
-- 演练页内联 JS 通过 `node --check`；用 jsdom 注入模拟接口做了 **21/21**
-  DOM 渲染与交互检查（首屏统计、代次「已退出/已补齐」徽标、缩略图节点、
-  metrics 预览、暂停切换、重发 toast、无脚本错误）。
+- 演练页内联 JS 通过 `node --check`；本次用 jsdom 注入模拟接口做了 **12/12**
+  针对存活列的 DOM 检查（g1 已退出 rc=0、g2 存活并带观测时间提示、仅有心跳的
+  g3 显示未知、监管器失联后 g2 转未知而 g1 仍退出、头部徽标在线→失联、
+  metrics 预览刷新）。
 - 全部 Python 源码 `compileall` 通过；`docker-compose.yml` 经 PyYAML 解析结构正确，
   并用 Docker 官方 CLI 27.5.1 + Compose v2.32.4 执行
   `docker compose -f docker-compose.yml config --quiet` 校验：**VALID**，
@@ -211,6 +248,16 @@ E2E 全部通过时退出码为 0，并自动清理临时目录；失败时保�
   端到端运行仍需在有 Docker 的宿主上执行一次（命令见上，预期与本地 E2E 同构）。
 - 未做真实浏览器（Chrome/Firefox）截图级点击验证；页面逻辑用 jsdom 与语法检查
   覆盖，CSS 布局未在多浏览器下实测。
+- **本次改动尚未在真实 Docker Compose 上跑过**（环境仍无 Docker 守护进程，
+  也没有 root/用户命名空间来起容器）。已验证的是同一套模块以普通进程拉起
+  （见 E2E 的失联/重启场景）；Compose 里新增的 `stop_signal: SIGTERM` 与
+  存活相关环境变量只做了静态检查。请在 Docker 宿主上补跑一次
+  `docker compose up --build` + `docker compose stop worker` / `start worker`。
+- 用 `docker compose stop worker` 时监管器先收到 SIGTERM，会优雅回收 worker 代次；
+  若用 `docker kill`/SIGKILL 强杀监管器，其 worker 子进程可能成为孤儿继续跑，
+  此时页面按设计只能显示「未知」，无法判定孤儿进程的真实存活。
+- 收集端后台轮询在监管器不可达期间每秒写入一次 kv 错误时间戳（仅两次小写入，
+  不影响 `/metrics`）；若希望完全静默，可改为只在状态翻转时记录。
 - 演练聚焦单收集端 + 单监管器 + 每代 2 线程的小规模剧本；未引入 Redis/消息队列，
   任务队列与去重存储用 SQLite 实现（足以支撑演练与单机演示，非高并发生产架构）。
 - 代码与文档目前位于工作区 `thumbnail-rotation-demo/` 目录，**尚未 git commit**

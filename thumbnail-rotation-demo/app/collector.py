@@ -3,6 +3,7 @@ pause/resume gate, rotation proxy and Prometheus metrics.
 """
 from __future__ import annotations
 
+import threading
 import time
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -21,13 +22,47 @@ STARTED_AT = time.time()
 config.THUMB_DIR.mkdir(parents=True, exist_ok=True)
 
 
+def _poll_supervisor_once() -> None:
+    """One authoritative liveness reading; persists it, never raises."""
+    try:
+        status, body = request_json(
+            "GET", f"{config.SUPERVISOR_URL}/state", timeout=config.SUPERVISOR_TIMEOUT
+        )
+    except Exception as exc:
+        db.record_supervisor_observation(None, str(exc))
+        return
+    if status != 200 or not isinstance(body, dict) or not isinstance(
+        body.get("generations"), list
+    ):
+        db.record_supervisor_observation(None, f"supervisor returned HTTP {status}")
+        return
+    db.record_supervisor_observation(body)
+
+
+def _supervisor_poller(stop_event: threading.Event) -> None:
+    while not stop_event.wait(config.SUPERVISOR_POLL_INTERVAL):
+        try:
+            _poll_supervisor_once()
+        except Exception as exc:  # pragma: no cover - defensive
+            db.record_supervisor_observation(None, repr(exc))
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     config.THUMB_DIR.mkdir(parents=True, exist_ok=True)
     db.init_db()
     db.log_event("collector_start", "收集端启动（状态持久化于 SQLite，重启后续算）")
-    yield
+    stop_event = threading.Event()
+    poller = threading.Thread(
+        target=_supervisor_poller, args=(stop_event,), name="supervisor-poller", daemon=True
+    )
+    poller.start()
+    try:
+        yield
+    finally:
+        stop_event.set()
+        poller.join(timeout=2.0)
 
 
 app = FastAPI(
@@ -102,20 +137,8 @@ class RedeliverIn(BaseModel):
 
 # ---------------------------------------------------------------- helpers
 
-def _supervisor_state() -> dict[str, Any] | None:
-    try:
-        status, body = request_json(
-            "GET", f"{config.SUPERVISOR_URL}/state", timeout=0.8
-        )
-        if status == 200 and isinstance(body, dict):
-            return body
-    except Exception:
-        return None
-    return None
-
-
 def _state_payload() -> dict[str, Any]:
-    return db.snapshot(_supervisor_state())
+    return db.snapshot()
 
 
 # ---------------------------------------------------------------- page
@@ -312,7 +335,7 @@ def _prometheus_text(snap: dict[str, Any]) -> str:
     header("gauge", "thumbnail_worker_generation_declared_final",
            "旧进程退出时自报的本代最终成功量")
     header("gauge", "thumbnail_generation_process_alive",
-           "监管器观测到的代次进程存活状态（1=存活，0=已退出/未知）")
+           "监管器确认的代次进程存活状态（1=存活，0=已确认退出；未确认/过期则省略该代）")
 
     for g in snap["generations"]:
         gid = g["id"]
@@ -330,11 +353,25 @@ def _prometheus_text(snap: dict[str, Any]) -> str:
             f'thumbnail_worker_generation_declared_final{{worker="{wname}",generation="{gid}"}} '
             f"{declared if declared is not None else 0}"
         )
-        alive = g.get("process_alive")
-        lines.append(
-            f'thumbnail_generation_process_alive{{generation="{gid}"}} '
-            f"{1 if alive else 0}"
-        )
+        # 1 = supervisor-confirmed alive (fresh observation), 0 = confirmed
+        # exit. Unconfirmed/expired generations are omitted entirely: an
+        # absence of proof must never be rendered as "0" (or as a heartbeat).
+        view = g.get("liveness")
+        if view == "alive":
+            lines.append(
+                f'thumbnail_generation_process_alive{{generation="{gid}"}} 1'
+            )
+        elif view == "exited":
+            lines.append(
+                f'thumbnail_generation_process_alive{{generation="{gid}"}} 0'
+            )
+
+    header("gauge", "thumbnail_supervisor_reachable",
+           "收集端最近一次拉取监管器 /state 是否成功（1=成功，0=失败）")
+    lines.append(
+        f"thumbnail_supervisor_reachable "
+        f"{1 if snap['supervisor'].get('reachable') else 0}"
+    )
 
     header("gauge", "thumbnail_collector_uptime_seconds", "收集端进程已运行秒数")
     lines.append(f"thumbnail_collector_uptime_seconds {time.time() - STARTED_AT:.3f}")
@@ -344,7 +381,9 @@ def _prometheus_text(snap: dict[str, Any]) -> str:
 
 @app.get("/metrics")
 def metrics() -> PlainTextResponse:
-    snap = db.snapshot(None)  # metrics must not depend on supervisor reachability
+    # Never waits on the supervisor: liveness comes from the poller's cached
+    # observations, success counters straight from SQLite.
+    snap = db.snapshot()
     return PlainTextResponse(
         _prometheus_text(snap),
         media_type="text/plain; version=0.0.4; charset=utf-8",

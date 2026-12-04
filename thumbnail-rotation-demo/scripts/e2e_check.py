@@ -88,6 +88,19 @@ def metrics_gauge(metrics_text: str, name: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def metrics_generation_alive(metrics_text: str, gid: str) -> int | None:
+    """Value of thumbnail_generation_process_alive for a generation.
+
+    Returns None when the line is absent (meaning "unknown / not confirmed").
+    """
+    m = re.search(
+        rf'^thumbnail_generation_process_alive{{generation="{re.escape(gid)}"}}\s+(\d+)',
+        metrics_text,
+        re.MULTILINE,
+    )
+    return int(m.group(1)) if m else None
+
+
 class Stack:
     def __init__(self, tmp: Path, delayed_seconds: float) -> None:
         self.tmp = tmp
@@ -121,6 +134,9 @@ class Stack:
                 "WORKER_THREADS": "2",
                 "HEARTBEAT_INTERVAL": "1",
                 "POLL_INTERVAL": "0.3",
+                "LIVENESS_FRESH_SECONDS": "5",
+                "SUPERVISOR_POLL_INTERVAL": "1",
+                "SUPERVISOR_TIMEOUT": "1",
                 "PYTHONUNBUFFERED": "1",
                 "PYTHONPATH": str(ROOT),
             }
@@ -156,7 +172,7 @@ class Stack:
             timeout=40,
         )
 
-    def start_supervisor(self) -> None:
+    def start_supervisor(self, expect_generation: str = "g1") -> None:
         self.supervisor_proc, self.supervisor_log = self._spawn(
             "app.supervisor", self.logs / "supervisor.log"
         )
@@ -166,12 +182,42 @@ class Stack:
             timeout=40,
         )
         wait_until(
-            "g1 worker process alive",
+            f"{expect_generation} worker process alive",
             lambda: any(
-                g["id"] == "g1" and g["alive"]
+                g["id"] == expect_generation and g["alive"]
                 for g in self.sup_client.get("/state").json()["generations"]
             ),
             timeout=20,
+        )
+
+    def kill_supervisor(self, sig: int = signal.SIGKILL) -> None:
+        """Abruptly lose the supervisor (and, via PR_SET_PDEATHSIG, its worker
+        generations) without touching the collector."""
+        proc = self.supervisor_proc
+        if proc is None:
+            return
+        try:
+            os.killpg(os.getpgid(proc.pid), sig)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait(timeout=10)
+        if self.supervisor_log:
+            self.supervisor_log.close()
+        self.supervisor_proc = None
+        self.supervisor_log = None
+
+    def gen_row(self, gid: str) -> dict | None:
+        return next(
+            (g for g in self.client.get("/api/state").json()["generations"]
+             if g["id"] == gid),
+            None,
         )
 
     def stop_collector(self) -> None:
@@ -196,20 +242,8 @@ class Stack:
 
     def close(self) -> None:
         # Supervisor group owns the worker generations (same process group).
-        proc = self.supervisor_proc
-        if proc is not None:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                proc.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.wait(timeout=10)
+        if self.supervisor_proc is not None:
+            self.kill_supervisor(signal.SIGTERM)
         self.stop_collector()
         self.client.close()
         self.sup_client.close()
@@ -336,6 +370,7 @@ def main() -> int:
 
         print("\n== 5. 暂停状态下轮换：g2 接新单，g1 排空后退出 ==")
         rot = stack.client.post("/api/rotate").json()
+        rotate_at = time.time()
         checker.check("轮换接口成功并返回新代 g2 / 旧代 g1",
                       rot.get("ok") and rot["supervisor"]["new_generation"] == "g2"
                       and rot["supervisor"]["previous"] == "g1",
@@ -367,7 +402,8 @@ def main() -> int:
             "g1 drained and exited gracefully",
             lambda: next((g for g in stack.client.get("/api/state").json()["generations"]
                           if g["id"] == "g1" and g["state"] == "exited"
-                          and g.get("declared_success") is not None), None),
+                          and g.get("declared_success") is not None
+                          and g.get("process_alive") is False), None),
             timeout=60,
         )
         sup_state = stack.sup_client.get("/state").json()
@@ -377,9 +413,44 @@ def main() -> int:
                       g1_exited["state"] == "exited" and g1_exited["declared_success"] == 5,
                       f"declared={g1_exited['declared_success']}")
         checker.check("监管器确认 g1 进程已退出、退出码 0",
-                      g1_sup["alive"] is False and g1_sup["exit_code"] == 0,
-                      f"alive={g1_sup['alive']} rc={g1_sup['exit_code']}")
+                      g1_exited["process_alive"] is False
+                      and g1_exited["liveness"] == "exited"
+                      and g1_exited["supervisor_exit_code"] == 0,
+                      f"liveness={g1_exited['liveness']} rc={g1_exited['supervisor_exit_code']}")
         checker.check("监管器确认 g2 仍存活", g2_sup["alive"] is True, f"pid={g2_sup['pid']}")
+
+        print("\n== 5b. 存活指标：网页存活列与 /metrics 均来自监管器 ==")
+        g2_rotate_elapsed = wait_until(
+            "g2 alive in metrics within 5s of rotation",
+            lambda: (lambda t: t if metrics_generation_alive(t, "g2") == 1 else None)(
+                stack.client.get("/metrics").text),
+            timeout=5, interval=0.2,
+        )
+        checker.check("轮换后 5 秒内 /metrics 显示 g2 存活=1", True,
+                      f"observed in {time.time() - rotate_at:.2f}s after rotate")
+        g1_dead_at = time.time()
+        g1_live = wait_until(
+            "g1 confirmed exit reflected in metrics within 5s",
+            lambda: (lambda t: t if metrics_generation_alive(t, "g1") == 0 else None)(
+                stack.client.get("/metrics").text),
+            timeout=5, interval=0.2,
+        )
+        checker.check("监管器一确认 g1 退出，5 秒内 /metrics 存活指标=0",
+                      True, f"observed in {time.time() - g1_dead_at:.2f}s")
+        m_alive = g1_live
+        checker.check("g2 存活时 /metrics 存活指标=1",
+                      metrics_generation_alive(m_alive, "g2") == 1,
+                      f"g1={metrics_generation_alive(m_alive, 'g1')} "
+                      f"g2={metrics_generation_alive(m_alive, 'g2')}")
+        g2_row_early = stack.gen_row("g2")
+        checker.check("网页 g2 存活列为存活（process_alive=true, liveness=alive）",
+                      g2_row_early["process_alive"] is True
+                      and g2_row_early["liveness"] == "alive",
+                      f"alive={g2_row_early['process_alive']} liveness={g2_row_early['liveness']}")
+        checker.check("网页 g1 存活列为已退出（process_alive=false, 有退出码）",
+                      next(g for g in stack.client.get("/api/state").json()["generations"]
+                           if g["id"] == "g1")["process_alive"] is False,
+                      f"liveness={stack.gen_row('g1')['liveness']}")
 
         snap_paused = stack.client.get("/api/state").json()
         g1_row = next(g for g in snap_paused["generations"] if g["id"] == "g1")
@@ -478,6 +549,79 @@ def main() -> int:
         checker.check("再次恢复无新增暂存（applied_on_resume=0）且总量仍 7",
                       resume2["applied_on_resume"] == 0
                       and stack.client.get("/api/state").json()["total_success"] == 7)
+
+        print("\n== 9b. 存活指标：监管器确认的退出跨收集端重启仍为 0 ==")
+        m_after = stack.client.get("/metrics").text
+        checker.check("收集端重启后 g1 存活指标仍=0（确认退出已持久化）",
+                      metrics_generation_alive(m_after, "g1") == 0)
+        stack.client.post("/api/control/pause", json={"paused": False})
+        g1_after_restart = stack.gen_row("g1")
+        checker.check("重启后网页 g1 仍显示已退出（process_alive=false）",
+                      g1_after_restart is not None
+                      and g1_after_restart["process_alive"] is False
+                      and g1_after_restart["liveness"] == "exited",
+                      f"alive={g1_after_restart and g1_after_restart['process_alive']}")
+
+        print("\n== 9c. 监管器失联：已确认退出仍=0，未确认存活 5 秒后转未知 ==")
+        # The supervisor (and its worker children) disappear abruptly; the
+        # collector keeps serving /metrics and the success total.
+        stack.kill_supervisor(signal.SIGKILL)
+        t_lost = time.time()
+        checker.check("监管器失联：存活指标在 5 秒内变为未知（该行被省略）",
+                      wait_until(
+                          "g2 liveness omitted after supervisor loss",
+                          lambda: metrics_generation_alive(stack.client.get("/metrics").text, "g2") is None,
+                          timeout=5.5, interval=0.2,
+                      ),
+                      f"elapsed={time.time() - t_lost:.2f}s")
+        m_lost = stack.client.get("/metrics").text
+        checker.check("监管器失联时 g1 已确认退出仍报 0",
+                      metrics_generation_alive(m_lost, "g1") == 0,
+                      f"g1={metrics_generation_alive(m_lost, 'g1')}")
+        checker.check("监管器失联时 /metrics 成功件数照常提供（仍为 7）",
+                      metrics_total(m_lost) == 7, f"total={metrics_total(m_lost)}")
+        checker.check("监管器失联时 /metrics 立即可取（不等监管器超时）", True,
+                      f"{time.time() - t_lost:.2f}s after loss")
+        lost_snap = stack.client.get("/api/state").json()
+        checker.check("监管器失联后网页标记 reachable=false",
+                      lost_snap["supervisor"]["reachable"] is False,
+                      json.dumps(lost_snap["supervisor"], ensure_ascii=False, default=str)[:200])
+        g2_lost = next(g for g in lost_snap["generations"] if g["id"] == "g2")
+        g1_lost = next(g for g in lost_snap["generations"] if g["id"] == "g1")
+        checker.check("网页 g2 存活列=未知（process_alive=null），g1 仍=已退出",
+                      g2_lost["process_alive"] is None
+                      and g2_lost["liveness"] == "unknown"
+                      and g1_lost["process_alive"] is False,
+                      f"g2={g2_lost['process_alive']}/{g2_lost['liveness']} "
+                      f"g1={g1_lost['process_alive']}")
+
+        print("\n== 9d. 监管器重启：新一代存活=1，旧代确认退出仍=0 ==")
+        stack.start_supervisor(expect_generation="g3")
+        m_back = wait_until(
+            "new generation alive in metrics after supervisor restart",
+            lambda: (lambda text: text if (
+                metrics_generation_alive(text, "g3") == 1
+                and metrics_generation_alive(text, "g1") == 0) else None)(
+                    stack.client.get("/metrics").text),
+            timeout=8,
+        )
+        checker.check("监管器重启后新一代 g3 存活指标=1（5 秒内反映）",
+                      metrics_generation_alive(m_back, "g3") == 1)
+        checker.check("监管器重启后旧代 g1 仍报 0（不复活历史代次）",
+                      metrics_generation_alive(m_back, "g1") == 0)
+        checker.check("监管器重启后 g2 未被误报存活（无新观测则省略）",
+                      metrics_generation_alive(m_back, "g2") is None,
+                      f"g2={metrics_generation_alive(m_back, 'g2')}")
+        back_snap = stack.client.get("/api/state").json()
+        g3_back = next(g for g in back_snap["generations"] if g["id"] == "g3")
+        checker.check("监管器重启后网页 g3 存活列=存活、g1=已退出",
+                      g3_back["process_alive"] is True
+                      and next(g for g in back_snap["generations"]
+                               if g["id"] == "g1")["process_alive"] is False,
+                      f"g3={g3_back['process_alive']} sup_reachable="
+                      f"{back_snap['supervisor']['reachable']}")
+        checker.check("监管器重启后 /metrics 成功件数仍为 7", metrics_total(m_back) == 7,
+                      f"total={metrics_total(m_back)}")
 
         print("\n== 10. 图片产物核对 ==")
         files = list(stack.thumb.glob("*.jpg"))

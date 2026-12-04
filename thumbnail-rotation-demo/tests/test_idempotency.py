@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -118,6 +119,97 @@ def main() -> int:
             "task_id": tid, "generation": "g2", "thumb_url": f"/thumbnails/{tid}.jpg"})
         t = client.get("/api/tasks/recent").json()["tasks"][0]
         check("任务完成状态落库", t["status"] == "done" and t["claimed_by"] == "g2")
+
+        # ---------------------------------------------------------- liveness
+        print("\n-- 存活指标（只认监管器观测，不信心跳/计数） --")
+        # g2 has claimed tasks above but was never registered; register it so
+        # it appears in the generations table, then drive observations here.
+        client.post("/api/generations/register", json={
+            "generation": "g2", "worker_name": "thumb-worker", "pid": 1002})
+        now = time.time()
+        db.record_supervisor_observation({
+            "boot_id": "unit-boot",
+            "current_id": "g2",
+            "worker_name": "thumb-worker",
+            "generations": [
+                {"id": "g1", "pid": 1001, "alive": False, "exit_code": 0,
+                 "stop_requested": True, "started_at": now - 10},
+                {"id": "g2", "pid": 1002, "alive": True, "exit_code": None,
+                 "stop_requested": False, "started_at": now},
+            ],
+        })
+        metrics = client.get("/metrics").text
+        check("确认退出代次存活指标=0",
+              "thumbnail_generation_process_alive{generation=\"g1\"} 0" in metrics)
+        check("监管器确认存活代次存活指标=1",
+              "thumbnail_generation_process_alive{generation=\"g2\"} 1" in metrics)
+        check("监管器可达 gauge=1", "thumbnail_supervisor_reachable 1" in metrics)
+
+        g1 = next(g for g in client.get("/api/state").json()["generations"]
+                  if g["id"] == "g1")
+        check("退出后网页存活列为已退出并带退出码",
+              g1["process_alive"] is False and g1["liveness"] == "exited"
+              and g1["supervisor_exit_code"] == 0)
+
+        # Age out the alive observation without touching the confirmed exit.
+        with db.db() as conn:
+            conn.execute(
+                "UPDATE liveness SET observed_at=? WHERE generation='g2'",
+                (now - 30,),
+            )
+        metrics = client.get("/metrics").text
+        check("存活观测过期后代次行被省略（不是 0、也不是 1）",
+              "thumbnail_generation_process_alive{generation=\"g2\"}" not in metrics)
+        check("过期不影响已确认退出的 g1=0",
+              "thumbnail_generation_process_alive{generation=\"g1\"} 0" in metrics)
+        snap = client.get("/api/state").json()
+        g2 = next(g for g in snap["generations"] if g["id"] == "g2")
+        check("网页对过期未确认代次标为未知（process_alive=null）",
+              g2["process_alive"] is None and g2["liveness"] == "unknown")
+
+        # Supervisor restart: a new snapshot without old generations must not
+        # resurrect or erase confirmed exits.
+        for gid, pid in (("g3", 1003), ("g4", 1004)):
+            client.post("/api/generations/register", json={
+                "generation": gid, "worker_name": "thumb-worker", "pid": pid})
+        db.record_supervisor_observation({
+            "boot_id": "unit-boot-2", "current_id": "g3", "worker_name": "thumb-worker",
+            "generations": [{"id": "g3", "pid": 1003, "alive": True}],
+        })
+        db.record_supervisor_observation({"boot_id": "unit-boot-2",
+                                          "generations": [{"id": "g4", "alive": True}]})
+        metrics = client.get("/metrics").text
+        check("监管器重启后已确认退出的 g1 仍报 0",
+              "thumbnail_generation_process_alive{generation=\"g1\"} 0" in metrics)
+        check("监管器重启未观测的旧代仍省略（不臆造存活）",
+              "thumbnail_generation_process_alive{generation=\"g2\"}" not in metrics)
+        check("新代 g3 存活=1",
+              "thumbnail_generation_process_alive{generation=\"g3\"} 1" in metrics)
+
+        # Unreachable supervisor only ages rows; it never flips a confirmed
+        # exit or touches success counters.
+        db.record_supervisor_observation(None, "connection refused")
+        with db.db() as conn:
+            conn.execute(
+                "UPDATE liveness SET observed_at=? WHERE generation='g3'", (now - 30,)
+            )
+        metrics = client.get("/metrics").text
+        check("监管器失联时 g1 仍报 0", "thumbnail_generation_process_alive{generation=\"g1\"} 0" in metrics)
+        check("监管器失联时存活行省略、可达 gauge=0",
+              "thumbnail_generation_process_alive{generation=\"g3\"}" not in metrics
+              and "thumbnail_supervisor_reachable 0" in metrics)
+        check("监管器失联时成功件数照常提供（仍为 3）",
+              'thumbnail_success_total{worker="thumb-worker"} 3' in metrics)
+
+        # Heartbeats alone must not make a generation "alive".
+        db.register_generation("g9", "thumb-worker", 1999)
+        client.post("/api/generations/heartbeat", json={
+            "generation": "g9", "pid": 1999, "state": "running",
+            "in_flight": 1, "completed": 4})
+        db.record_supervisor_observation(None, "connection refused")
+        metrics = client.get("/metrics").text
+        check("只有心跳、无监管器观测的代次不报存活（行省略）",
+              "thumbnail_generation_process_alive{generation=\"g9\"}" not in metrics)
 
     # Durability: a fresh snapshot through the same file-backed DB reads totals.
     check("SQLite 持久化：重新读取总量仍为 3", db.snapshot()["total_success"] == 3)
